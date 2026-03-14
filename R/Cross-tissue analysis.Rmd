@@ -1,0 +1,319 @@
+---
+title: "MetR vs CE transcriptomics: publication workflow"
+author: "Philip Ruppert"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    fig_height: 7
+editor_options:
+  chunk_output_type: console
+
+
+# Analysis scope
+
+This notebook keeps the publication-facing core analyses only:
+
+- cross-tissue PCA plots
+- cross-tissue UPset plots
+
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+source(here::here("R/package-loading.R"))
+source(here::here("R/functions_cross.R"))
+
+# ensure output folders exist for plot exports
+dir.create(here::here("doc"), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here("doc/all_tissues"), recursive = TRUE, showWarnings = FALSE)
+
+```
+
+# RNA-seq
+## Loading data/metadata
+```{r data/metadata, message=FALSE, warning=FALSE, eval=FALSE}
+tissue_of_interest <- "eWAT"
+
+# read in data
+data <- read_matching_counts(tissue_of_interest)
+colnames(data)
+
+# read in metadata
+metadata <- read_matching_metadata(tissue_of_interest)
+colnames(metadata)
+
+metadata <- metadata %>%
+    mutate(group = description %>%
+            str_remove(".+?(?=ct)") %>%
+            str_remove(".+?(?=me)") %>%
+            str_replace("_", "-") %>% 
+            str_replace("ctrl-rt", "Ctrl-RT") %>%
+            str_replace("ctrl-ce", "Ctrl-CE") %>%
+            str_replace("metr-rt", "MetR-RT") %>%
+            str_replace("metr-ce", "MetR-CE")) %>%
+    mutate(tissue = str_extract(description, tissue_of_interest)) %>%
+    filter(tissue == tissue_of_interest) %>% 
+    dplyr::group_by(group) %>%
+    dplyr::mutate(counter = row_number()) %>%
+    dplyr::ungroup() %>%
+    mutate(replicates = str_c(group, "-", counter)) %>% 
+    dplyr::select(-counter)
+
+# adjust metadata for interaction design dds
+metadata <- metadata %>% 
+    mutate(
+        diet = str_split(group, "-", simplify = TRUE)[, 1], # retain everything before "-"
+        temperature = str_split(group, "-", simplify = TRUE)[, 2]  # retain everything after "-"
+    )
+
+```
+
+## Data filtering
+**Test if data info match data file, rename, select tissue**
+```{r testmatch, message=FALSE, warning=FALSE, eval=FALSE}
+all(rownames(metadata$sample_id) %in% colnames(data)) #test if data info match data file - should be TRUE
+all(rownames(metadata$sample_id) == colnames(data)) #test if data info match data file - should be TRUE
+
+data <- data %>% 
+    rename_with( ~ str_remove(., "_.*"), everything()) %>%
+    dplyr::select(all_of(metadata$sample_id)) %>% 
+    rename_with( ~ metadata$description[match(.x, metadata$sample_id)]) %>% 
+    rownames_to_column(var = "geneid") %>% 
+    as_tibble()
+
+colnames(data)
+
+```
+
+## Loading all 4 tissues datasets
+```{r loading all 4 tissues by hand, eval=FALSE}
+# rename data to data_tissue_of_interest with paste function
+df_name <- paste("data", tissue_of_interest, sep = "_")
+assign(df_name, data)
+
+meta_name <- paste("metadata", tissue_of_interest, sep = "_")
+assign(meta_name, metadata)
+
+```
+
+## Collating & saving
+```{r join all 4 tissues, eval=FALSE}
+# join all 4 tissues with left_join.
+# the order of the datasets should be Liver, iBAT, iWAT, eWAT
+data <- data_Liver %>% 
+    left_join(data_iBAT, by = "geneid") %>% 
+    left_join(data_iWAT, by = "geneid") %>% 
+    left_join(data_eWAT, by = "geneid") %>% 
+    as_tibble()
+
+# bindrows metadata
+metadata <- metadata_Liver %>% 
+    bind_rows(metadata_iBAT) %>% 
+    bind_rows(metadata_iWAT) %>% 
+    bind_rows(metadata_eWAT) %>% 
+    as_tibble()
+
+data %>% vroom::vroom_write(
+    file = here::here("data-raw/raw_counts_all.csv"),
+    col_names = TRUE,
+    delim = "\t"
+)
+
+metadata %>%
+    vroom::vroom_write(
+        file = here::here("data/metadata_all.csv"),
+        col_names = TRUE,
+        delim = "\t"
+    )
+
+```
+
+# Load all 4 tissues
+```{r load joined datatables}
+data <- read.table(
+    here::here("data-raw/raw_counts_all.csv"),
+    header = TRUE,
+    check.names = FALSE,
+    row.names = 1) 
+
+metadata <- read.table(here::here("data/metadata_all.csv"),
+                       header = TRUE,
+                       check.names = FALSE) %>% 
+        mutate(tissue_replicates = str_c(tissue, "_", replicates))
+
+ann <- read.delim("data/mouse_genes.vM32.txt", header = TRUE, sep = "\t", fill = TRUE, quote = "") %>% as_tibble()
+
+```
+
+## Filter specific samples out
+```{r outliers}
+
+data <- data %>% 
+    dplyr::select(-c("JWK_1299_eWAT_ctrl_rt", "JWK_1301_eWAT_ctrl_rt", "JWK_1277_eWAT_ctrl_rt", "JWK_1288_eWAT_metr_rt", "JWK_1327_iBAT_ctrl_ce"))
+
+metadata <- metadata %>%
+    dplyr::filter(!(description %in% c("JWK_1299_eWAT_ctrl_rt", "JWK_1301_eWAT_ctrl_rt", "JWK_1277_eWAT_ctrl_rt", "JWK_1288_eWAT_metr_rt", "JWK_1327_iBAT_ctrl_ce")))
+
+```
+
+## Data filtering
+**Filtering data in a "more stringent" way**
+```{r data_filt, message=FALSE, warning=FALSE}
+nrow(data)
+data <- data.matrix(data, rownames.force = NA)
+
+data <- data[rowMin(data) >= 1 & rowMeans(data) > 10, ] %>%
+                as.data.frame() %>% rownames_to_column(var="gene") %>% as_tibble()
+
+data <- data %>% column_to_rownames(var = "gene") %>% as.data.frame()
+
+nrow(data)
+
+```
+
+# Create DESeq2Dataset object
+Use the function **levels** to evaluate on the dds object and verify the control is first, otherwise relevel using the function **factor**. 
+```{r dds_pro interaction glm, message=FALSE, warning=FALSE}
+# interaction analysis // Run script from here again after outlier analysis
+dds_pro <-
+    DESeqDataSetFromMatrix(countData = data,
+                           colData = metadata,
+                           design = ~ diet + temperature + diet:temperature)
+
+# # "Control" must always be first
+levels(dds_pro$diet)
+levels(dds_pro$temperature)
+dds_pro$diet <-
+    factor(dds_pro$diet,
+           levels = c("Ctrl","MetR"))
+dds_pro$temperature <-
+    factor(dds_pro$temperature,
+           levels = c("RT","CE"))
+levels(dds_pro$diet)
+levels(dds_pro$temperature)
+
+```
+
+## Calculate size factors
+Calculate size factors for normalization using the function **estimateSizeFactors** and store them in the dds object. Verify the size factors were stored using the function **sizeFactors**
+```{r normalization1, message=FALSE, warning=FALSE}
+## Generate the normalized counts
+dds_pro <- estimateSizeFactors(dds_pro)
+sizeFactors(dds_pro)
+
+# rlog_norm_counts_deseq <- assay(rlog(dds_pro, blind = TRUE)) %>% 
+#     data.frame() %>% 
+#     rownames_to_column(var = "gene") %>% 
+#     as_tibble()
+
+```
+
+# PCA/Corr Hm
+Apply variance stabilizing transformation **vst** to the data and plot PCA using **plotPCA**
+```{r multipleplots vst1, message=FALSE, warning=FALSE}
+# Transform normalized counts using the rlog transformation
+### Transform counts for data visualization
+vstd_pro <- vst(dds_pro, blind=TRUE)    # variance stabilizing transformation
+
+### Heatmap Correlation
+# Extract variance stabilized transformed counts
+vstd_mx_pro <- assay(vstd_pro)
+
+# Calculate correlation values
+vstd_cor_pro <- cor(vstd_mx_pro)    ## cor() is a base R function
+
+# Plot heatmap
+ComplexHeatmap::Heatmap(vstd_cor_pro)
+
+
+### Tissue wide PCA
+metadata_pca <- metadata %>% 
+    column_to_rownames("description") %>%
+    dplyr::select(-sample_id) %>% 
+    mutate(group = factor(group, levels = c("Ctrl-RT", "Ctrl-CE", "MetR-RT", "MetR-CE"))) %>% 
+    rename_with(snakecase::to_title_case)
+
+# select top 1000 genes with highest variance
+var_features <- matrixStats::rowVars(vstd_mx_pro) %>% order(decreasing = TRUE) %>% head(1000)
+vstd_features <- vstd_pro[var_features, ]
+vstd_features_mx <- assay(vstd_features)
+
+# change ENS names to gene names
+vstd_features_mx <- vstd_features_mx %>%
+    as.data.frame() %>%
+    rownames_to_column(var = "gene_id") %>%
+    mutate(gene_id = str_replace(gene_id, "\\..*", "")) %>%  # Remove everything after the dot
+    left_join(ann %>% dplyr::select(gene_id, gene_name), by = "gene_id") %>%
+    dplyr::select(-gene_name) %>%
+    column_to_rownames("gene_id")
+    # dplyr::select(-gene_id) %>%
+    # column_to_rownames("gene_name")
+
+# Create PCA object
+pcaData <- pca(vstd_features_mx, metadata = metadata_pca)
+
+# Plot PCA
+pca_plot <- biplot(
+  pcaData,
+  colby = "Tissue",
+  shape = "Group",
+  legendPosition = 'right',
+  lab = NULL,
+  gridlines.minor = FALSE,
+  pointSize = 4,
+  encircle = TRUE,
+  hline = 0,
+  vline = 0,
+  encircleFill = TRUE,
+  axisLabSize = 20,
+  legendLabSize = 20,
+  legendTitleSize = 20  # Size of legend title
+)
+
+pca_plot
+
+ggsave(here::here("doc/all_tissues/pca_plot.pdf"), plot = pca_plot, width = 8, height = 6, dpi = 600)
+
+# pairs plot
+pairs_plot <- pairsplot(pcaData, colby = "Tissue")
+pairs_plot
+ggsave(here::here("doc/all_tissues/pairs_plot.png"), plot = pairs_plot, width = 12, height = 9, dpi = 600)
+
+# Plot loadings
+loadings_plot <- plotloadings(pcaData,
+    rangeRetain = 0.06,
+    labSize = 4.0,
+    title = 'Loadings plot',
+    subtitle = 'PC1, PC2, PC3, PC4, PC5',
+    caption = 'Top 1% variables',
+    # shape = 24,
+    # col = c('limegreen', 'black', 'red3'),
+    drawConnectors = TRUE)
+
+loadings_plot
+ggsave(here::here("doc/all_tissues/loadings_plot.png"), plot = loadings_plot, width = 8, height = 6, dpi = 600)
+
+```
+
+# Upset graphs
+```{r Upset plots}
+all_tissues <- c("liver", "ibat", "iwat", "ewat")
+
+comparisons <- c("Ctrl_CEvsCtrl_RT",
+                 "MetR_RTvsCtrl_RT",
+                 "MetR_CEvsCtrl_CE",
+                 "MetR_CEvsMetR_RT",
+                 "MetR_CEvsCtrl_RT",
+                 "interaction")
+
+
+# read in dge csv files
+DGE_list <- map(all_tissues, import_degs) %>%
+    list_flatten()
+
+
+#draw and save upset plots
+map(comparisons, generate_UPSET_plot)
+
+```

@@ -1,0 +1,17 @@
+Package: MetRvsCEtranscriptomics
+Type: Project
+Title: MetR vs Cold-Exposure Transcriptomics Reproducibility Repository
+Version: 1.0.0
+Authors@R: person(given = "Philip", family = "Ruppert", role = c("aut", "cre"))
+Description: Reproducibility repository containing scripts and processed
+    data used for differential expression and enrichment analyses in the
+    MetR versus cold-exposure transcriptomics study.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Imports:
+    knitr,
+    rmarkdown,
+    tidyverse,
+    DESeq2,
+    clusterProfiler,
+    ComplexHeatmap

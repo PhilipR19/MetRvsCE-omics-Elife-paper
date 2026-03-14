@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+title: "MetRvsCE-transcriptomics"
+message: "If you use this repository, please cite it as below."
+type: software
+authors:
+  - family-names: Ruppert
+    given-names: Philip
+repository-code: "https://github.com/PhilipR19/MetRvsCE-transcriptomics"
+license: MIT

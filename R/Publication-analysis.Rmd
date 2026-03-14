@@ -1,0 +1,1004 @@
+---
+title: "MetR vs CE transcriptomics: publication workflow"
+author: "Philip Ruppert"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    fig_height: 7
+editor_options:
+  chunk_output_type: console
+
+
+# Analysis scope
+
+This notebook keeps the publication-facing core analyses only:
+
+- DEG extraction and DEG summary tables
+- volcano plots
+- PCA plots
+- UpSet plots
+- GSEA and GSEA summary plots
+- top-30 DEG/GSEA heatmaps
+- signal log-ratio (SLR) plots
+
+---
+
+# Setup
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+source(here::here("R/package-loading.R"))
+source(here::here("R/functions_new.R"))
+
+# define tissue of interest // iWAT, eWAT, iBAT, Liver
+tissue_of_interest <- "Liver"
+
+# ensure output folders exist for table + plot exports
+dir.create(here::here("doc"), recursive = TRUE, showWarnings = FALSE)
+dir.create(here::here(file.path("doc", tissue_of_interest)), recursive = TRUE, showWarnings = FALSE)
+
+# this also defines the order of the comparisons and how they're depicted/processed by map functions
+comparisons <- c(
+    "Ctrl_CEvsCtrl_RT",
+    "MetR_RTvsCtrl_RT",
+    "MetR_CEvsMetR_RT",
+    "MetR_CEvsCtrl_CE",
+    "interaction",
+    "MetR_CEvsCtrl_RT"
+)
+
+# levels
+plot_levels = c("Ctrl-RT", "Ctrl-CE", "MetR-RT", "MetR-CE")
+
+# Define custom colors for the groups
+custom_colors <- c(
+    "Ctrl-RT" = "#FE9A00",
+    "Ctrl-CE" = "#E35B29",
+    "MetR-RT" = "#7F0D00",
+    "MetR-CE" = "#924CCA"
+)
+
+set.seed(12345)
+```
+
+# Load dataset
+```{r load dataset, include=FALSE}
+# load count table of tissue of interest
+dge_df <-
+    readr::read_delim(here::here(paste0("data/counts_", tissue_of_interest, "_rlog.csv")), col_names = TRUE, delim = "\t")
+
+dge_df_slr <-
+    readr::read_delim(here::here(paste0("data/counts_", tissue_of_interest, "_slr.csv")), col_names = TRUE, delim = "\t")
+
+# load metadata of tissue of interest
+metadata <-
+    readr::read_delim(here::here(paste0(
+        "data/metadata_", tissue_of_interest, ".csv")), col_names = TRUE, delim = "\t") %>%
+    dplyr::arrange(factor(group, levels = plot_levels)) # arrange metadata for plotting
+
+## test whether metadata and dge_df match
+sample_columns <- colnames(dge_df) %>% keep(~ str_starts(.x, "JWK_"))
+
+ordered_columns <- metadata %>% 
+    pull(description)
+
+missing_in_metadata <- base::setdiff(sample_columns, ordered_columns)  
+missing_in_dge <- base::setdiff(ordered_columns, sample_columns)  
+
+# Check for mismatches
+if (length(missing_in_metadata) > 0 || length(missing_in_dge) > 0) {
+    stop(
+        paste(
+            "Mismatch detected:",
+            if (length(missing_in_metadata) > 0) 
+                paste("\nSamples in dge_df but missing in metadata:", paste(missing_in_metadata, collapse = ", ")),
+            if (length(missing_in_dge) > 0) 
+                paste("\nSamples in metadata but missing in dge_df:", paste(missing_in_dge, collapse = ", "))
+        )
+    )
+} else {
+    # If no mismatch, continue with analysis and remove unnecessary variables
+    message("All JWK_ samples match between dge_df and metadata.")
+    rm(missing_in_metadata, missing_in_dge, sample_columns)
+}
+
+dge_df_export <- dge_df %>% dplyr::select(ensembl, contains("JWK"))
+dge_df_export %>% vroom::vroom_write(file = here::here(
+        paste0(
+            "doc/",
+            sep = "",
+            tissue_of_interest,
+            sep = "",
+            "/",
+            "dge_export.csv"
+        )
+    )) 
+```
+
+## P-value distribution
+```{r p-value histograms}
+dge_df %>% 
+    dplyr::select(starts_with("padj_")) %>% 
+    hist.data.frame() 
+
+```
+
+# Identify all DEGs
+```{r Create DEG lists and export}
+# Extract + export all DEGs according to FC +/-1.5 and padj < 0.05
+all_degs <- purrr::map(comparisons, extract_degs) %>% 
+    set_names(comparisons) 
+
+all_degs %>%
+    write_xlsx(, path = here::here(paste0("doc/",
+                   sep = "",
+                   tissue_of_interest,
+                sep = "/", "allDEGs.xlsx")))
+
+```
+
+## Barplot DEG counts
+```{r Calcuate n DEGs + Barplot per comparison}
+# count DEGs for each comparison. hard-coded cutoff of 0.001
+deg_counted <- purrr::map_dfr(all_degs, count_n, mode = "dge") %>%
+    dplyr::mutate(comparison = rep(comparisons, each = 2)) %>%
+    dplyr::mutate(comparison = factor(comparison,
+                                      levels = comparisons))
+
+deg_counted %>%
+    dplyr::select(-label_y) %>%
+    vroom::vroom_write(file = here::here(
+        paste0(
+            "doc/",
+            sep = "",
+            tissue_of_interest,
+            sep = "",
+            "/",
+            "barplot_degs_summary.csv"
+        )
+    )) 
+
+deg_counted %>% dplyr::select(-label_y) %>%
+    knitr::kable()
+
+# Create Barplot
+barplot <- ggplot(deg_counted, aes(fill = regulation, y = n, x = comparison)) +
+    geom_chicklet(position = "stack", colour = "black") +
+    labs(fill = "regulation") +
+    ggtitle(paste0(tissue_of_interest)) +
+    xlab(expression ("")) +
+    ylab(expression ("# DEGs")) + # (FDR < 0.05 + abs(log2FC > 0.14))"
+    geom_text(aes(label = n, y = label_y), colour = "black") +
+    theme_bw(base_size = 14) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    scale_fill_brewer(palette = "Pastel1")
+
+barplot
+ 
+ggsave(
+    plot = barplot,
+    here::here(
+        paste0(
+            "doc/",
+            sep = "",
+            tissue_of_interest,
+            sep = "",
+            "/",
+            "barplot_degs",
+            ".pdf"
+        )
+    ),
+    width = 8,
+    height = 6,
+    dpi = 600
+)
+
+```
+
+## Creating top DEG vectors
+```{r add sd column for sorting of genes and create df for pca and heatmap}
+# how many genes to plot for PCA and heatmap
+top_gene <- 1000
+
+# select top X regulated genes by SD
+v_top1000 <- dge_df %>% 
+    get_gene_vector(mode = "top", top_genes = top_gene, column_prefix = "JWK")
+
+```
+
+# Initial exploration
+## PCA
+```{r PCA plots}
+# generate df for PCA plots for top XXXX genes (see top_dge_vector)
+dge4pca_df <- dge_df %>%
+    prepare_df4pca(vector = v_top1000, column_prefix = "JWK")
+
+# call function to generate PCA plots
+dge4pca_df %>% generate_PCA_plots(top_gene, meta = metadata)
+
+```
+
+## Volcano plots
+```{r Volcano plots}
+# Apply the function to each DataFrame, find the overall maximum absolute log_fc value, and round it up to the next whole integer
+x_max <- all_degs %>% 
+  map_dbl(find_max_log_fc) %>% 
+  max() %>% 
+  ceiling() %>% 
+  c()
+
+# Apply the function to each DataFrame and find the overall minimum padj value
+min_padj <- all_degs %>% 
+  map_dbl(find_min_padj) %>% 
+  min()
+
+# Round the transformed value up to the next 50 increment
+y_max <- ceiling(-log10(min_padj) / 25) * 25
+
+# draw volcano plots
+# imap(all_degs, ~ generate_VOLC_plot(.x, .y)) # allblack
+walk(comparisons, generate_VOLC_plot_v2) # colored
+
+```
+
+## Upset plots
+```{r Upset plots}
+generate_UPSET_plot <- function(df) {
+    
+    gene_lists <- list(
+        Ctrl_CEvsCtrl_RT = df$Ctrl_CEvsCtrl_RT %>%
+            pull(ensembl),
+        MetR_RTvsCtrl_RT = df$MetR_RTvsCtrl_RT %>%
+            pull(ensembl),
+        # MetR_CEvsCtrl_CE = df$MetR_CEvsCtrl_CE %>%
+        #     pull(ensembl),
+        # MetR_CEvsMetR_RT = df$MetR_CEvsMetR_RT %>%
+        #     pull(ensembl),
+        MetR_CEvsCtrl_RT = df$MetR_CEvsCtrl_RT %>%
+            pull(ensembl),
+        Interaction = df$interaction %>%
+            pull(ensembl)
+    )
+    
+    m = make_comb_mat(gene_lists, mode = c("distinct"))
+
+    ss = set_size(m)
+    cs = comb_size(m)
+
+    ht = UpSet(m,
+               set_order = order(ss),
+               comb_order = order(comb_degree(m), -cs),
+               pt_size = unit(8, "mm"),
+               lwd = 6,
+               # column_title = tissue_of_interest,
+               column_title_gp = gpar(fontsize = 20),
+               row_names_gp = gpar(fontsize = 20),
+               top_annotation = HeatmapAnnotation(
+                   "Intersection size" = anno_barplot(cs,
+                                                      ylim = c(0, max(cs)*1),
+                                                      numbers_gp = gpar(fontsize = 20),
+                                                      border = FALSE,
+                                                      gp = gpar(fill = "black"),
+                                                      height = unit(10, "cm"),
+                                                      add_numbers = TRUE,
+                                                      numbers_rot = 90,
+                                                      axis_param = list(
+                                                          gp = gpar(fontsize = 20)
+                                                      )
+                   ),
+                   annotation_name_side = "left",
+                   annotation_name_rot = 90, # Adjust font size for annotation names
+                   annotation_name_gp = gpar(fontsize = 20)  # Increase this value to make text larger
+               ),
+               right_annotation = NULL,
+               show_row_names = TRUE,
+               comb_col = ifelse(comb_degree(m) > 1, "black", "orange"))
+
+    pdf(file = here::here(
+        paste0(
+            "doc/", tissue_of_interest, "/Upset_graph.pdf")
+    ), width = 8, height = 6)
+
+    ht = draw(ht)
+    dev.off()
+    
+
+    cs_tibble <- cs %>%
+        as.data.frame() %>%
+        rename_with(~str_replace(., "\\.", "unique_genes")) %>%
+        rownames_to_column(var = "code") %>%
+        as_tibble()
+
+    comb_tibble <- names(gene_lists) %>%
+        as_tibble() %>%
+        dplyr::rename(tissue = value) %>%
+        mutate(code = c("1000", "0100", "0010", "0001")) %>%
+        mutate(total_genes = ss) %>%
+        left_join(cs_tibble, by = c("code" = "code")) %>%
+        mutate(joined_genes = total_genes - unique_genes,
+               joined_genes_per = unique_genes / total_genes * 100)
+
+    inset <- comb_tibble %>%
+        mutate(tissue = fct_rev(fct_reorder(tissue, total_genes))) %>%  # Reorder factor based on total_genes and reverse it
+        ggplot() +
+        geom_col(
+            aes(y = tissue, x = total_genes, fill = "All regulated genes"),
+            alpha = 1,
+            width = 0.8
+        ) +
+        geom_col(
+            aes(y = tissue, x = unique_genes, fill = "Condition-specific genes"),
+            alpha = 1,
+            width = 0.8
+        ) +
+        scale_fill_manual(values = c(
+            "All regulated genes" = "black",
+            "Condition-specific genes" = "orange"
+        )) +
+        xlab("Set Size") +
+        theme_minimal() +
+        theme(
+            axis.text = element_text(size = 16, color = "black"),
+            # Change axis text color to black
+            axis.title.x = element_text(size = 16, color = "black"),
+            # Change axis title color to black
+            axis.title.y = element_blank(),
+            # Remove y-axis label as it's now the tissue names
+            panel.grid = element_blank(),
+            # Remove grid
+            plot.title = element_blank(),
+            # Remove title
+            legend.position = "none",
+            # Remove legend
+            axis.line.x = element_line(color = "black"),
+            # Add x-axis line
+            axis.line.y = element_blank(),
+            # Remove y-axis line
+            axis.ticks.x = element_line(color = "black"),
+            # Add x-axis ticks
+            axis.ticks.length = unit(5, "pt")  # Increase the length of the ticks
+        ) +
+        scale_x_reverse(
+            breaks = seq(0, max(comb_tibble$total_genes), by = 1000),
+            limits = c(max(comb_tibble$total_genes), 0),
+            expand = c(0, 0)
+        ) +  # Reverse the x-axis, add ticks for every thousand, and set limits
+        scale_y_discrete(position = "right")  # Move y-axis labels to the right side
+
+    ggsave(here::here(
+        paste0(
+            "doc/", 
+            tissue_of_interest, 
+            "/Upset_graph_inset.pdf")), 
+        plot = inset, width = 4, height = 3, dpi = 600)
+    
+}
+
+all_degs %>% generate_UPSET_plot()
+
+```
+
+## Top30 Heatmaps
+```{r Complexheatmaps for top30 genes per condition}
+# Assuming all_degs is a named list of dataframes
+top30_list <- purrr::imap(all_degs, function(df, df_name) {
+    extract_top30degs(df, df_name) }) %>%
+    purrr::flatten() %>%
+    map(., ~ ljoin_raw_values(.x, dge_df_slr))
+
+# Loop through the list with purrr::map(), passing the dataframe and its name
+purrr::map2(top30_list, names(top30_list), ~ {
+  # Call the heatmap function with the dataframe (.x) and its name (.y)
+  generate_HM_top30(.x, dfname = .y)
+})
+
+```
+
+# Geneset-based analysis
+## GSEA analysis + barplot
+```{r Clusterprofiler: GSEA}
+# Run Gsea and return a list with ALL 360 KEGG gene sets
+Gsea_sum_list <- purrr::map(comparisons, gsea_analysis_kegg) %>%
+    purrr::set_names(comparisons) # set names of "comparisons" in Gsea_sum list
+
+Gsea_sum_list %>% 
+    write_xlsx(, path = here::here(paste0("doc/",
+                   sep = "",
+                   tissue_of_interest,
+                sep = "/", "allGSEAs.xlsx")))
+
+gsea_counted <- purrr::map_dfr(Gsea_sum_list, count_n, mode = "gsea") %>%
+    dplyr::mutate(comparison = rep(comparisons, each = 2)) %>%
+    dplyr::mutate(comparison = factor(comparison,
+                                      levels = comparisons))
+
+gsea_counted %>% dplyr::select(-label_y) %>%
+    knitr::kable()
+
+# Create Barplot
+barplot2 <- ggplot(gsea_counted, aes(fill = regulation, y = n, x = comparison)) +
+    geom_chicklet(position = "stack", colour = "black") +
+    labs(fill = "regulation") +
+    ggtitle(paste0(tissue_of_interest)) +
+    xlab(expression ("")) +
+    ylab(expression ("# GSEAs")) + # (FDR < 0.05 + abs(log2FC > 0.14))"
+    geom_text(aes(label = n, y = label_y), colour = "black") +
+    theme_bw(base_size = 14) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    scale_fill_brewer(palette = "Pastel1")
+
+barplot2
+ 
+ggsave(
+    plot = barplot2,
+    here::here(
+        paste0(
+            "doc/",
+            sep = "",
+            tissue_of_interest,
+            sep = "",
+            "/",
+            "barplot_gseas",
+            ".pdf"
+        )
+    ),
+    width = 8,
+    height = 6,
+    dpi = 600
+)
+
+```
+
+## GSEA NES score plot
+```{r GSEA NES score plot}
+# Extract top25 gene sets by p.adjust
+v_gsea_sig <- Gsea_sum_list %>% 
+    bind_rows() %>% 
+    dplyr::filter(Group != "interaction") %>%
+    arrange((p.adjust)) %>% 
+    distinct(ID, .keep_all = TRUE) %>%
+    slice_head(n = 25) %>% 
+    pull(Description)
+
+# Extract top25 gene sets by NES
+v_gsea_nes <- Gsea_sum_list %>% 
+    bind_rows() %>% 
+    dplyr::filter(Group != "interaction") %>%
+    arrange(desc(abs(NES))) %>% 
+    distinct(ID, .keep_all = TRUE) %>%
+    slice_head(n = 25) %>% 
+    pull(Description)
+
+# Print the differences and pick one vector
+cat("Pathways in v_gsea_sig but not in v_gsea_nes:\n")
+print(base::setdiff(v_gsea_sig, v_gsea_nes))
+
+cat("\nPathways in v_gsea_nes but not in v_gsea_sig:\n")
+print(base::setdiff(v_gsea_nes, v_gsea_sig))
+
+# plot NES graph
+generate_NES_plot(
+  gsea_list = Gsea_sum_list, 
+  gsea_ids = v_gsea_nes)
+
+## trial
+generate_NES_plot_up_down <- function(
+  gsea_list,
+  contrast_name,
+  filename_suffix,
+  order_by_reference = TRUE
+) {
+
+replacements <- c(
+  "Viral protein interaction with cytokine and cytokine receptor" = "Viral protein and cytokine receptor interaction",
+  "Chemical carcinogenesis - reactive oxygen species" = "Chemical carcinogenesis – ROS",
+  "Endocrine and other factor-regulated calcium reabsorption" = "Endocrine-regulated calcium reabsorption",
+  "Metabolism of xenobiotics by cytochrome P450" = "Metabolism of xenobiotics by CYP450",
+  "Alanine, aspartate and glutamate metabolism" = "Ala, Asp and Glu metabolism"
+)
+
+  make_plot <- function(reg_type, suffix_ext) {
+    # Top 20 GSEA terms (use original names for filtering)
+    v_gsea <- gsea_list[[contrast_name]] %>%
+      dplyr::filter(p.adjust < 0.05, regulation == reg_type) %>%
+      arrange(desc(abs(NES))) %>%
+      slice_head(n = 20) %>%
+      pull(Description)
+
+    # Collect data
+    Gsea_top_data <- map_df(gsea_list, collect_gsea_data, gsea_ids = v_gsea) %>%
+      dplyr::filter(Group %in% comparisons_new) %>%
+      mutate(
+        Group = factor(Group, levels = comparisons_new),
+        core_enrichment_count = str_count(core_enrichment, "/") + 1,
+        GeneRatio = core_enrichment_count / setSize,
+        Description = stringr::str_replace_all(Description, replacements)
+      )
+
+    # Set y-axis order
+    if (order_by_reference) {
+      reference_order <- Gsea_top_data %>%
+        dplyr::filter(Group == contrast_name) %>%
+        arrange(desc(NES)) %>%
+        pull(Description) %>%
+        unique()
+      Gsea_top_data$Description <- factor(Gsea_top_data$Description, levels = reference_order)
+    } else {
+      Gsea_top_data$Description <- factor(Gsea_top_data$Description, levels = stringr::str_replace_all(v_gsea, replacements))
+    }
+
+    # Axis ticks
+    x_breaks <- pretty(c(min(Gsea_top_data$NES), max(Gsea_top_data$NES)), n = 6)
+
+    # Plot
+    NES_plot <- ggplot(Gsea_top_data, aes(x = NES, y = Description)) +
+      geom_vline(xintercept = x_breaks, linetype = "dashed", color = "grey60", linewidth = 0.4) +
+      geom_vline(xintercept = 0, color = "black", linewidth = 0.6) +
+      geom_point(aes(size = GeneRatio, color = Group, shape = relevant), stroke = 0.8) +
+      scale_shape_manual(name = "Significant", values = c("yes" = 16, "no" = 21), labels = c("yes" = "Yes", "no" = "No")) +
+      scale_size_continuous(name = "Gene Ratio") +
+      scale_color_manual(values = custom_colors_new) +
+      scale_x_continuous(breaks = x_breaks, expand = expansion(mult = c(0.05, 0.05))) +
+      labs(
+        title = paste("Top 20 GSEAs for", contrast_name),
+        x = "Normalized Enrichment Score (NES)",
+        y = ""
+      ) +
+      theme_minimal() +
+      theme(
+        plot.title = element_text(size = 11, hjust = 0.5, vjust = -0.5),
+        axis.text.x = element_text(size = 10, color = "black"),
+        axis.title.x = element_text(size = 10, color = "black"),
+        axis.title.y = element_text(size = 10, color = "black"),
+        axis.text.y = element_text(size = 10, color = "black"),
+        legend.text = element_text(size = 10, color = "black"),
+        legend.title = element_text(size = 10, color = "black"),
+        panel.border = element_rect(color = "black", fill = NA, size = 1),
+        panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank(),
+        axis.ticks.length = unit(5, "pt"),
+        axis.ticks.x = element_line(color = "black"),
+        legend.key.height = unit(8, "pt"),
+        legend.spacing.y = unit(2, "pt")
+      ) +
+      scale_y_discrete(limits = rev(levels(Gsea_top_data$Description))) +
+      guides(
+        colour = guide_legend(override.aes = list(size = 5)),
+        shape = guide_legend(override.aes = list(size = 5))
+      )
+
+    # Save
+    ggsave(
+      plot = NES_plot,
+      here::here(paste0("doc/", tissue_of_interest, "/", "GSEA_NES_plot_", filename_suffix, "_", suffix_ext, ".pdf")),
+      width = 7, height = 4, dpi = 600
+    )
+  }
+
+  make_plot("pos-enriched", "up")
+  make_plot("neg-enriched", "down")
+}
+
+generate_NES_plot_up_down(Gsea_sum_list, "MetR_CEvsCtrl_RT", "sum")
+generate_NES_plot_up_down(Gsea_sum_list, "interaction", "int")
+generate_NES_plot_up_down(Gsea_sum_list, "Ctrl_CEvsCtrl_RT", "cold")
+generate_NES_plot_up_down(Gsea_sum_list, "MetR_RTvsCtrl_RT", "metr")
+
+```
+
+# Specific
+## Signal log ratio
+```{r SLR xy plot}
+# cold vs metr effect
+generate_SLR_plot(factor1 = "Ctrl_CEvsCtrl_RT", factor2 = "MetR_RTvsCtrl_RT")
+
+generate_SLR_plots_v3 <- function(base = "MetR_CEvsCtrl_RT",
+                                  x_contrast = "Ctrl_CEvsCtrl_RT",
+                                  y_contrast = "MetR_RTvsCtrl_RT",
+                                  interaction_contrast = "interaction",
+                                  log2fc_cutoff = 1.5,
+                                  padj_cutoff = 0.05,
+                                  custom_col = custom_colors2) {
+  
+  # 1. Get significant genes from base contrast (up or down)
+    ensembl_ids <- all_degs[[base]] %>% pull(ensembl)
+  
+  # 2. Check presence in other contrasts
+  sig_in_x   <- ensembl_ids %in% all_degs[[x_contrast]]$ensembl
+  sig_in_y   <- ensembl_ids %in% all_degs[[y_contrast]]$ensembl
+  sig_in_int <- ensembl_ids %in% all_degs[[interaction_contrast]]$ensembl
+  
+  # 3. Create annotation table
+  sig_df <- tibble(
+    ensembl = ensembl_ids,
+    Significance = case_when(
+      sig_in_x & sig_in_y ~ "Additive",
+      sig_in_x ~ x_contrast,
+      sig_in_y ~ y_contrast,
+      sig_in_int ~ "Interaction",
+      TRUE ~ "Other"
+    )
+  ) %>%
+    mutate(Significance = factor(Significance, levels = c("Additive", "Interaction", x_contrast, y_contrast, "Other")))
+  
+  # 4. Merge with expression data
+  log2fc_cols <- c(paste0("log2FC_", x_contrast), paste0("log2FC_", y_contrast), paste0("log2FC_", base))
+  
+  plot_data <- dge_df %>%
+    dplyr::select(ensembl, gene_name, all_of(log2fc_cols)) %>%
+    inner_join(sig_df, by = "ensembl") %>%
+    mutate(Significance = factor(Significance, levels = c("Other", x_contrast, y_contrast, "Interaction", "Additive"))) %>%
+    arrange(Significance)
+  
+  # 5. Axis limits
+  x_vals <- plot_data[[log2fc_cols[1]]]
+  y_vals <- plot_data[[log2fc_cols[2]]]
+  
+  x_min <- floor(min(x_vals, na.rm = TRUE))
+  x_max <- ceiling(max(x_vals, na.rm = TRUE))
+  y_min <- floor(min(y_vals, na.rm = TRUE))
+  y_max <- ceiling(max(y_vals, na.rm = TRUE))
+  
+  lim_pos <- max(x_max, y_max)
+  lim_neg <- min(x_min, y_min)
+  x_lim <- c(lim_neg, lim_pos)
+  y_lim <- c(lim_neg, lim_pos)
+  
+  axis_breaks_x <- seq(x_lim[1], x_lim[2], 1)
+  axis_breaks_y <- seq(y_lim[1], y_lim[2], 1)
+  
+  # 6. R² and n
+  r2 <- cor(x_vals, y_vals, use = "complete.obs")^2
+  annot_text <- paste0("R² = ", round(r2, 2), "\nn = ", nrow(plot_data))
+  
+  ann_x <- x_lim[1] + 0.5 
+  ann_y <- y_lim[2]
+  
+  # 7. Color map
+  color_df <- enframe(custom_col, name = "factor", value = "color") %>%
+    filter(factor %in% c(x_contrast, y_contrast)) %>%
+    bind_rows(tibble(factor = c("Additive", "Interaction", "Other"),
+                     color = c("black", "orange", "darkgrey"))) %>%
+    deframe()
+  
+  # 8. Plot
+  pl <- ggplot(plot_data, aes(x = .data[[log2fc_cols[1]]],
+                              y = .data[[log2fc_cols[2]]],
+                              color = Significance)) +
+    geom_point(size = 2) +
+    geom_smooth(method = "lm", se = FALSE, color = "darkgrey", size = 1.5, fullrange = TRUE) +
+    scale_color_manual(values = color_df) +
+    scale_x_continuous(limits = x_lim, breaks = axis_breaks_x) +
+    scale_y_continuous(limits = y_lim, breaks = axis_breaks_y) +
+    coord_fixed() +
+    ggh4x::coord_axes_inside(labels_inside = TRUE) +
+labs(
+  x = bquote("log"[2]*"FC " * .(x_contrast)),
+  y = bquote("log"[2]*"FC " * .(y_contrast)),
+  colour = "Significant in"
+) +
+    annotate("text", x = ann_x, y = ann_y, label = annot_text, hjust = 0, vjust = 1, size = 6) +
+    theme_classic(base_size = 18) +
+    theme(
+      legend.position = "right",
+      legend.title = element_text(face = "bold", size = 18),
+      legend.text = element_text(size = 16),
+      axis.text = element_text(size = 16, color = "black"),
+      axis.line = element_line(color = "black")
+    )
+  
+  # 9. Save
+  ggsave(
+    plot = pl,
+    filename = file.path("doc", tissue_of_interest, "SLR_sum_combined.pdf"),
+    width = 8,
+    height = 6,
+    dpi = 600
+  )
+  
+  print(pl)
+  return(pl)
+}
+
+generate_SLR_plots_v3()
+
+generate_SLR_plots_v5 <- function(base = "MetR_CEvsCtrl_RT",
+                                  x_contrast = "Ctrl_CEvsCtrl_RT",
+                                  y_contrast = "MetR_RTvsCtrl_RT",
+                                  interaction_contrast = "interaction",
+                                  log2fc_cutoff = 1.5,
+                                  padj_cutoff = 0.05,
+                                  custom_col = custom_colors2) {
+  
+  # 1. Get significant genes from base contrast (up or down)
+  ensembl_ids <- all_degs[[base]] %>% pull(ensembl)
+  
+  # 2. Check presence in other contrasts
+  sig_in_x   <- ensembl_ids %in% all_degs[[x_contrast]]$ensembl
+  sig_in_y   <- ensembl_ids %in% all_degs[[y_contrast]]$ensembl
+  sig_in_int <- ensembl_ids %in% all_degs[[interaction_contrast]]$ensembl
+  
+  # 3. Create annotation table
+  sig_df <- tibble(
+    ensembl = ensembl_ids,
+    Significance = case_when(
+      sig_in_x & sig_in_y ~ "Additive",
+      sig_in_x ~ x_contrast,
+      sig_in_y ~ y_contrast,
+      sig_in_int ~ "Interaction",
+      TRUE ~ "Other"
+    )
+  ) %>%
+    mutate(Significance = factor(Significance, levels = c("Additive", "Interaction", x_contrast, y_contrast, "Other")))
+  
+  # 4. Merge with expression data
+  log2fc_cols <- c(paste0("log2FC_", x_contrast), paste0("log2FC_", y_contrast), paste0("log2FC_", base))
+  
+  plot_data <- dge_df %>%
+    dplyr::select(ensembl, gene_name, all_of(log2fc_cols)) %>%
+    inner_join(sig_df, by = "ensembl") %>%
+    mutate(Significance = factor(Significance, levels = c("Other", x_contrast, y_contrast, "Interaction", "Additive"))) %>%
+    arrange(Significance)
+  
+  # 5. Axis limits
+  x_vals <- plot_data[[log2fc_cols[1]]]
+  y_vals <- plot_data[[log2fc_cols[2]]]
+  
+  x_min <- floor(min(x_vals, na.rm = TRUE))
+  x_max <- ceiling(max(x_vals, na.rm = TRUE))
+  y_min <- floor(min(y_vals, na.rm = TRUE))
+  y_max <- ceiling(max(y_vals, na.rm = TRUE))
+  
+  lim_pos <- max(x_max, y_max)
+  lim_neg <- min(x_min, y_min)
+  x_lim <- c(lim_neg, lim_pos)
+  y_lim <- c(lim_neg, lim_pos)
+  
+  axis_breaks_x <- seq(x_lim[1], x_lim[2], 1)
+  axis_breaks_y <- seq(y_lim[1], y_lim[2], 1)
+  
+  # 6. R² and n
+  r2 <- cor(x_vals, y_vals, use = "complete.obs")^2
+  annot_text <- paste0("R² = ", round(r2, 2), "\nn = ", nrow(plot_data))
+  
+  ann_x <- x_lim[1] + 0.5 
+  ann_y <- y_lim[2]
+  
+  # 7. Plot
+  pl <- ggplot(plot_data, aes(x = .data[[log2fc_cols[1]]],
+                              y = .data[[log2fc_cols[2]]])) +
+    geom_point(size = 1.5, alpha = 1, color = "black") +
+    geom_smooth(method = "lm", se = FALSE, color = "darkgrey", size = 1.5, fullrange = TRUE) +
+    scale_x_continuous(limits = x_lim, breaks = axis_breaks_x) +
+    scale_y_continuous(limits = y_lim, breaks = axis_breaks_y) +
+    coord_fixed() +
+    ggh4x::coord_axes_inside(labels_inside = TRUE) +
+labs(
+  x = bquote("log"[2]*"FC " * .(x_contrast)),
+  y = bquote("log"[2]*"FC " * .(y_contrast))
+) +
+    annotate("text", x = ann_x, y = ann_y, label = annot_text, hjust = 0, vjust = 1, size = 6) +
+    theme_classic(base_size = 18) +
+    theme(
+      legend.position = "right",
+      axis.text = element_text(size = 16, color = "black"),
+      axis.line = element_line(color = "black")
+    )
+  
+  # 8. Save
+  ggsave(
+    plot = pl,
+    filename = file.path("doc", tissue_of_interest, "SLR_sum_combined.pdf"),
+    width = 6,
+    height = 6,
+    dpi = 600
+  )
+  
+  print(pl)
+  return(pl)
+}
+
+generate_SLR_plots_v5()
+
+```
+
+## Regulation ratio
+```{r Regulation ratio}
+# How are genes regulated by MetR_CE regulated?
+classify_gene_regulation <- function(df) {
+  df %>%
+    dplyr::mutate(
+      sig_A = padj_Ctrl_CEvsCtrl_RT < 0.05 & abs(log2FC_Ctrl_CEvsCtrl_RT) > 0.585,
+      sig_B = padj_MetR_RTvsCtrl_RT < 0.05 & abs(log2FC_MetR_RTvsCtrl_RT) > 0.585,
+      sig_AB = padj_MetR_CEvsCtrl_RT < 0.05 & abs(log2FC_MetR_CEvsCtrl_RT) > 0.585,
+      sig_int = padj_interaction < 0.05 & abs(log2FC_interaction) > 0.585,
+
+      expected_add = log2FC_Ctrl_CEvsCtrl_RT + log2FC_MetR_RTvsCtrl_RT,
+      synergy_score = ifelse(abs(expected_add) < 1e-6, NA,
+                             log2(abs(log2FC_MetR_CEvsCtrl_RT / expected_add))),
+
+      SynergyClass = dplyr::case_when(
+        is.na(synergy_score) ~ "Undefined",
+        !sig_int ~ "Additive",
+        synergy_score > 0 & sig_int ~ "Synergistic",
+        synergy_score < 0 & sig_int ~ "Antagonistic",
+        TRUE ~ "Additive"
+      )
+    ) %>%
+    dplyr::filter(sig_A | sig_B | sig_AB) %>%
+    dplyr::mutate(
+      UD_A = dplyr::case_when(
+        log2FC_Ctrl_CEvsCtrl_RT > 0 & sig_A ~ "Up",
+        log2FC_Ctrl_CEvsCtrl_RT < 0 & sig_A ~ "Down",
+        TRUE ~ "Unchanged"
+      ),
+      UD_B = dplyr::case_when(
+        log2FC_MetR_RTvsCtrl_RT > 0 & sig_B ~ "Up",
+        log2FC_MetR_RTvsCtrl_RT < 0 & sig_B ~ "Down",
+        TRUE ~ "Unchanged"
+      ),
+      UD_AB = dplyr::case_when(
+        log2FC_MetR_CEvsCtrl_RT > 0 & sig_AB ~ "Up",
+        log2FC_MetR_CEvsCtrl_RT < 0 & sig_AB ~ "Down",
+        TRUE ~ "Unchanged"
+      ),
+      UD_int = dplyr::case_when(
+        log2FC_interaction > 0 & sig_int ~ "Up",
+        log2FC_interaction < 0 & sig_int ~ "Down",
+        TRUE ~ "Unchanged"
+      )
+    ) %>%
+    dplyr::mutate(
+      SingleTx = dplyr::case_when(
+        UD_A == "Up" & UD_B == "Up" ~ "Cooperative",
+        UD_A == "Down" & UD_B == "Down" ~ "Cooperative",
+        UD_A == "Unchanged" & UD_B == "Unchanged" ~ "Cooperative",
+        TRUE ~ "Competitive"
+      ),
+      DualTx = dplyr::case_when(
+        SingleTx == "Cooperative" & UD_A == "Up" & UD_AB == "Up" ~ "Concordant",
+        SingleTx == "Cooperative" & UD_A == "Down" & UD_AB == "Down" ~ "Concordant",
+        SingleTx == "Cooperative" & UD_A == "Up" & UD_AB == "Down" ~ "Discordant",
+        SingleTx == "Cooperative" & UD_A == "Down" & UD_AB == "Up" ~ "Discordant",
+        SingleTx == "Cooperative" & UD_A == "Unchanged" & UD_AB == "Up" ~ "Co-dependent",
+        SingleTx == "Cooperative" & UD_A == "Unchanged" & UD_AB == "Down" ~ "Co-dependent",
+        SingleTx == "Competitive" & UD_A == "Up" & UD_AB == "Up" ~ "Ctrl_CE-dominant",
+        SingleTx == "Competitive" & UD_A == "Down" & UD_AB == "Down" ~ "Ctrl_CE-dominant",
+        SingleTx == "Competitive" & UD_B == "Up" & UD_AB == "Up" ~ "MetR_RT-dominant",
+        SingleTx == "Competitive" & UD_B == "Down" & UD_AB == "Down" ~ "MetR_RT-dominant",
+        sig_A & sig_B & !sig_AB ~ "Mutually masked",
+        sig_A & !sig_B & !sig_AB ~ "MetR_RT-masked",
+        !sig_A & sig_B & !sig_AB ~ "Ctrl_CE-masked",
+        TRUE ~ "Other"
+      )
+    ) %>%
+    dplyr::mutate(RegulationType = paste(DualTx, SynergyClass, sep = " – ")) %>%
+    dplyr::select(
+      ensembl, gene_name,
+      UD_A, UD_B, UD_AB, UD_int,
+      SynergyClass, RegulationType
+    )
+}
+reg_df <- dge_df %>% 
+    classify_gene_regulation()
+
+plot_stacked_DualTx <- function(df, 
+                                mode = c("absolute", "relative"),
+                                filter_mode = c("AB-regulated", "A-masked", "B-masked"),
+                                title = NULL) {
+
+  mode <- match.arg(mode)
+  filter_mode <- match.arg(filter_mode)
+
+  # Set x-axis variable based on filter_mode
+  x_var <- switch(filter_mode,
+    "AB-regulated" = "UD_AB",
+    "A-masked"     = "UD_A",
+    "B-masked"     = "UD_B"
+  )
+
+  # Apply filtering logic
+  base_df <- dplyr::filter(
+    df,
+    dplyr::case_when(
+      filter_mode == "AB-regulated" ~ df$UD_AB %in% c("Up", "Down"),
+      filter_mode == "A-masked"     ~ df$UD_AB == "Unchanged" & df$UD_A %in% c("Up", "Down"),
+      filter_mode == "B-masked"     ~ df$UD_AB == "Unchanged" & df$UD_B %in% c("Up", "Down")
+    )
+  )
+
+  # Count and total
+base_count <- base_df %>%
+  group_by(!!sym(x_var), RegulationType) %>%
+  summarise(n = n(), .groups = "drop")
+
+totals <- base_count %>%
+  group_by(!!sym(x_var)) %>%
+  summarise(total_n = sum(n), .groups = "drop")
+
+  rel_tbl <- base_count %>%
+    left_join(totals, by = x_var) %>%
+    mutate(proportion = n / total_n)
+
+  ann_abs <- totals %>% mutate(bar_y = total_n)
+  ann_rel <- totals %>% mutate(bar_y = 1)
+
+  # Color palette
+regulation_colors <- c(
+  "Ctrl_CE-dominant – Additive"        = "#1f77b4",   # strong blue
+  "Ctrl_CE-dominant – Antagonistic"    = "#aec7e8",   # light blue
+  "MetR_RT-dominant – Additive"        = "#2ca02c",   # green
+  "MetR_RT-dominant – Antagonistic"    = "#a1d99b",   # soft green
+  "Concordant – Additive"              = "#ff7f0e",   # orange
+  "Concordant – Antagonistic"          = "#ffbb78",   # light orange
+  "Co-dependent – Additive"            = "#8c564b",   # brown
+  "Co-dependent – Synergistic"         = "#e377c2",   # pink
+  "Ctrl_CE-masked – Additive"          = "#9467bd",   # purple
+  "Ctrl_CE-masked – Antagonistic"      = "#d0b9e1",   # light purple
+  "MetR_RT-masked – Additive"          = "#6baed6",   # steel blue
+  "MetR_RT-masked – Antagonistic"      = "#9ecae1",   # light steel blue
+  "Mutually masked – Additive"         = "#d62728",   # red
+  "Mutually masked – Antagonistic"     = "#fca6a6",   # light red
+  "Other – Synergistic"                = "#999999"    # grey
+)
+
+  base_theme <- theme_classic(base_size = 20) +
+    theme(
+      text         = element_text(color = "black"),
+      axis.text    = element_text(color = "black"),
+      axis.title   = element_text(color = "black"),
+      legend.title = element_text(color = "black"),
+      legend.text  = element_text(color = "black"),
+      plot.title   = element_text(hjust = 0.5, size = 18)
+    )
+
+  # Plot generation
+  if (mode == "absolute") {
+    p <- ggplot(base_count, aes(x = !!sym(x_var), y = n, fill = RegulationType)) +
+      geom_bar(stat = "identity", color = "black") +
+      scale_fill_manual(values = regulation_colors) +
+      geom_text(data = ann_abs,
+                mapping = aes(x = !!sym(x_var), y = bar_y, label = paste0("n = ", total_n)),
+                vjust = -0.3, size = 5, colour = "black", inherit.aes = FALSE) +
+      scale_y_continuous(expand = c(0, 0), limits = c(0, max(ann_abs$bar_y) * 1.05)) +
+      labs(x = NULL, y = "Gene count", fill = "Regulation", title = title) +
+      base_theme
+  } else {
+    p <- ggplot(rel_tbl, aes(x = !!sym(x_var), y = proportion, fill = RegulationType)) +
+      geom_bar(stat = "identity", color = "black") +
+      scale_fill_manual(values = regulation_colors) +
+      geom_text(data = ann_rel,
+                mapping = aes(x = !!sym(x_var), y = bar_y, label = paste0("n = ", total_n)),
+                vjust = -0.3, size = 5, colour = "black", inherit.aes = FALSE) +
+      scale_y_continuous(labels = scales::percent_format(accuracy = 1),
+                         expand = c(0, 0), limits = c(0, 1.05)) +
+      labs(x = NULL, y = "Relative gene count (%)", fill = "Regulation", title = title) +
+      base_theme
+  }
+  
+  save_path <- file.path(
+    "doc", tissue_of_interest,
+    paste0("Regulation", "_", filter_mode, "_", mode, ".pdf")
+  )
+  
+  ggsave(
+    plot = p,
+    filename = save_path,
+    width = 8,
+    height = 6,
+    dpi = 600
+  )
+
+  return(p)
+}
+
+# Create all three plots
+plot_stacked_DualTx(reg_df, mode = "relative", filter_mode = "AB-regulated", title = "MetR_CEvsCtrl_RT DEGs")
+plot_stacked_DualTx(reg_df, mode = "relative",filter_mode = "A-masked", title = "Ctrl_CEvsCtrl_RT excluded DEGs")
+plot_stacked_DualTx(reg_df, mode = "relative",filter_mode = "B-masked", title = "MetR_RTvsCtrl_RT excluded DEGs")
+
+plot_stacked_DualTx(reg_df, mode = "absolute", filter_mode = "AB-regulated", title = "MetR_CEvsCtrl_RT DEGs")
+plot_stacked_DualTx(reg_df, mode = "absolute",filter_mode = "A-masked", title = "Ctrl_CEvsCtrl_RT excluded DEGs")
+plot_stacked_DualTx(reg_df, mode = "absolute",filter_mode = "B-masked", title = "MetR_RTvsCtrl_RT excluded DEGs")
+
+```
+
