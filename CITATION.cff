@@ -6,13 +6,14 @@ type: software
 authors:
   - family-names: Ruppert
     given-names: Philip
+    orcid: "https://orcid.org/0000-0002-4028-8200"
 
 doi: 10.5281/zenodo.19024718
 repository-code: "https://github.com/PhilipR19/MetRvsCE-transcriptomics"
 
 license: MIT
-version: "1.0.0"
-date-released: 2025-01-01
+version: "v1.0.0"
+date-released: 2025-03-14
 
 abstract: >
   Reproducibility repository containing code and processed data required to reproduce
