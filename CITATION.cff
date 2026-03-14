@@ -1,9 +1,19 @@
 cff-version: 1.2.0
 title: "MetRvsCE-transcriptomics"
-message: "If you use this repository, please cite it as below."
+message: "If you use this repository, please cite it as follows."
 type: software
+
 authors:
   - family-names: Ruppert
     given-names: Philip
+
+doi: 10.5281/zenodo.19024718
 repository-code: "https://github.com/PhilipR19/MetRvsCE-transcriptomics"
+
 license: MIT
+version: "1.0.0"
+date-released: 2025-01-01
+
+abstract: >
+  Reproducibility repository containing code and processed data required to reproduce
+  transcriptomic analyses and figures associated with the MetR vs CE study.
